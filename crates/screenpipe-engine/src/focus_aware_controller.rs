@@ -87,8 +87,9 @@ pub struct FocusAwareController {
     /// Currently focused monitor identity, or `None` if unknown.
     current_focus: Mutex<Option<MonitorIdentity>>,
     /// Wall-clock time the most recent focus/unknown event was received. If
-    /// nothing arrives for `STALE_FOCUS_CUTOFF`, we treat the state as
-    /// Unknown so all monitors stay Active (safe default).
+    /// nothing arrives for `STALE_FOCUS_CUTOFF`, we ask the tracker instead,
+    /// and only when it cannot resolve do all monitors stay Active (safe
+    /// default).
     last_event_time: Mutex<Instant>,
     /// Health grace measures continuous unresolved time, not notification age.
     unresolved_since: Mutex<Option<Instant>>,
@@ -289,29 +290,43 @@ impl FocusAwareController {
     }
 
     fn state_for_identity(&self, identity: &MonitorIdentity) -> CaptureState {
-        // Stale-focus safety: if no focus event has landed in 30s, assume
-        // the tracker stalled (native thread blocked, notifications dropped
-        // during sleep/wake, etc.) and treat everything as Active. Matches
-        // the Null-tracker all-Active fallback so a broken focus source
-        // never silently freezes capture on non-focused monitors.
+        // Stale-focus safety: if no focus event has landed in 30s, the
+        // tracker may have stalled (native thread blocked, notifications
+        // dropped during sleep/wake, etc.). A quiet event stream is also
+        // normal, though: events only flow when focus changes, so 30s in one
+        // app goes quiet too. Pull the tracker's own resolution, as
+        // `hosts_focus_for_identity` does, and treat everything as Active
+        // only when it cannot resolve. That matches the Null-tracker
+        // all-Active fallback, so a broken focus source never silently
+        // freezes capture on non-focused monitors.
+        //
+        // Failing open while the tracker still resolved made every unfocused
+        // display Active while `hosts_focus` stayed false. The capture path
+        // releases a non-focus display's screenshot stream after each frame,
+        // so the stream was torn down and recreated every second or two, and
+        // macOS kept raising screen-recording prompts with the permission
+        // granted.
         let last_event_elapsed = self
             .last_event_time
             .lock()
             .ok()
             .map(|t| t.elapsed())
             .unwrap_or_else(|| Duration::from_secs(0));
-        if last_event_elapsed >= STALE_FOCUS_CUTOFF {
-            return CaptureState::Active;
-        }
-
-        // If focus is Unknown (no data yet), everything is Active — safest
-        // fallback. Preserves existing behaviour when the tracker can't
-        // resolve the cursor to a monitor.
-        let current = self
-            .current_focus
-            .lock()
-            .expect("focus-aware current_focus mutex poisoned")
-            .clone();
+        let current = if last_event_elapsed >= STALE_FOCUS_CUTOFF {
+            let resolved = self.tracker.current();
+            if resolved.is_none() {
+                return CaptureState::Active;
+            }
+            resolved
+        } else {
+            // If focus is Unknown (no data yet), everything is Active —
+            // safest fallback. Preserves existing behaviour when the tracker
+            // can't resolve the cursor to a monitor.
+            self.current_focus
+                .lock()
+                .expect("focus-aware current_focus mutex poisoned")
+                .clone()
+        };
         let Some(current_identity) = current else {
             return CaptureState::Active;
         };
@@ -650,6 +665,31 @@ mod tests {
 
         assert!(ctrl.hosts_focus_for_identity(&focused));
         assert!(!ctrl.hosts_focus_for_identity(&other));
+    }
+
+    /// A quiet event stream with a tracker that still resolves must not
+    /// promote the unfocused display to Active. `hosts_focus` says false for
+    /// it, and an Active display that does not host focus has its screenshot
+    /// stream released after every frame: the stream churned every second or
+    /// two and macOS kept raising screen-recording prompts.
+    #[tokio::test]
+    async fn stale_events_with_resolving_tracker_keep_unfocused_monitor_cold() {
+        let focused = MonitorIdentity::new(2, Some("LG_5120x2880_0,0".to_string()));
+        let other = MonitorIdentity::new(1, Some("Color_LCD_3024x1964_2560,0".to_string()));
+        let tracker: Arc<dyn FocusTracker> =
+            Arc::new(StaticFocusTracker::resolving(focused.clone()));
+        let ctrl = FocusAwareController::new(tracker);
+
+        ctrl.set_focus_identity_for_test(focused.clone());
+        ctrl.backdate_last_event_for_test(Instant::now() - Duration::from_secs(60));
+
+        assert_eq!(ctrl.state_for_identity(&focused), CaptureState::Active);
+        assert_eq!(ctrl.state_for_identity(&other), CaptureState::Cold);
+        assert_eq!(
+            ctrl.state_for_identity(&other) == CaptureState::Active,
+            ctrl.hosts_focus_for_identity(&other),
+            "capture state and focus hosting must agree for the unfocused display"
+        );
     }
 
     #[tokio::test]
