@@ -48,6 +48,14 @@ four places:
 
 Set `LOCAL_ONLY = false` to get stock upstream behavior back.
 
+## Carried upstream fixes
+
+- `fix(capture): keep streams of Active unfocused displays`, open upstream as
+  PR #8088 (branch `fix/unfocused-stream-churn` on `origin`). Stops the
+  second display's capture stream restarting every 1 to 3 seconds. Once a
+  release includes it, the rebase drops the duplicate; if it conflicts
+  instead, skip it (`git rebase --skip`) when upstream has the same change.
+
 ## Rebase
 
 `./rebuild.sh` does the whole loop: make `main` and all tags match upstream
